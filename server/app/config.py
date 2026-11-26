@@ -1,0 +1,31 @@
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    # App
+    APP_NAME: str = "AgroResilience API"
+    DEBUG: bool = True
+
+    # MongoDB - REQUIRED, set it in .env (never hardcode credentials here)
+    MONGO_URL: str
+    DB_NAME: str = "agroresilience"
+
+    # Auth
+    JWT_SECRET: str = "change-me-in-production"
+    JWT_ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24          # 1 day
+    REFRESH_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 30    # 30 days ("keep me signed in")
+
+    # Farm limits (per PRD: "Area within analysis limit")
+    MAX_FARM_AREA_HA: float = 50.0
+    MIN_FARM_AREA_HA: float = 0.01
+
+    # OpenRouter (AI module) - set in .env; empty means the AI endpoints return 503
+    OPENROUTER_API_KEY: str = ""
+    OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
+    OPENROUTER_MODEL: str = "openai/gpt-4o-mini"
+
+
+settings = Settings()

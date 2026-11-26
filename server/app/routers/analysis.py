@@ -1,0 +1,224 @@
+import asyncio
+import logging
+from datetime import datetime, timedelta, timezone
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from shapely.geometry import shape
+
+from app.db import get_db
+from app.models.analysis import AnalysisRun, RunStatus, SourceProgress, SourceStatus
+from app.routers.auth import get_current_user_id
+from app.services.farm_access import get_accessible_farm, get_owned_farm
+from app.services.nasa.power import fetch_power_climatology
+from app.services.nasa.terrain import terrain_summary
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/farms", tags=["analysis"])
+
+# Sources shown on the dashboard. NASA POWER and SRTM are wired below; the rest
+# stay as honest data gaps until they are connected.
+TRACKED_SOURCES: dict[str, SourceStatus] = {
+    "NASA POWER": SourceStatus.pending,
+    "GPM/IMERG": SourceStatus.pending,
+    "Landsat": SourceStatus.pending,
+    "MODIS/VIIRS": SourceStatus.pending,
+    "ECOSTRESS": SourceStatus.episodic,   # overpass-dependent
+    "SRTM": SourceStatus.available,       # static terrain
+    "SMAP": SourceStatus.episodic,        # updates periodically
+    "GRACE-FO": SourceStatus.available,   # regional trend
+}
+
+# Sources that a run actually pulls. Each one reports live progress.
+# Add a source here when you wire it (Landsat, SMAP, ...).
+PULL_PLAN: list[str] = ["NASA POWER", "SRTM"]
+
+UNWIRED_GAP = "Landsat, MODIS/VIIRS, ECOSTRESS, SMAP and GRACE-FO are not connected yet"
+STALE_RUN_AFTER = timedelta(minutes=10)  # a RUNNING run older than this is treated as dead
+
+
+def run_doc_to_model(doc: dict) -> AnalysisRun:
+    return AnalysisRun(
+        id=str(doc["_id"]),
+        farm_id=doc["farm_id"],
+        status=doc.get("status", RunStatus.queued),
+        window=doc.get("window", "Jan-Dec history"),
+        requested_at=doc.get("requested_at", datetime.now(timezone.utc)),
+        completed_at=doc.get("completed_at"),
+        error=doc.get("error"),
+        indicators=doc.get("indicators"),
+        sources=doc.get("sources", {}),
+        progress=doc.get("progress", {}),
+    )
+
+
+async def _save(run_oid, **fields) -> None:
+    await get_db().analysis_runs.update_one({"_id": run_oid}, {"$set": fields})
+
+
+async def execute_nasa_pull(run_oid, boundary: dict) -> None:
+    """
+    Background task: pull NASA POWER climate and SRTM terrain for the farm, in
+    parallel, saving per-source progress as each one starts and finishes.
+    A source that fails becomes a named data gap instead of being guessed.
+    If nothing at all can be retrieved the run is FAILED.
+    """
+    as_of = datetime.now(timezone.utc).date().isoformat()
+    sources = {k: v.value for k, v in TRACKED_SOURCES.items()}
+    progress = {name: SourceProgress.queued.value for name in PULL_PLAN}
+    indicators: dict = {"as_of": as_of}
+    gaps: list[str] = []
+
+    async def set_state(name: str, state: SourceProgress) -> None:
+        progress[name] = state.value
+        await _save(run_oid, progress=dict(progress))
+
+    try:
+        point = shape(boundary["geometry"]).centroid
+        lat, lng = point.y, point.x
+
+        async def pull_power() -> None:
+            await set_state("NASA POWER", SourceProgress.running)
+            try:
+                power = await fetch_power_climatology(lat, lng)
+                if any(v < 0 for v in power["rainfall"]["monthly_mm"]):
+                    raise ValueError("POWER returned fill values for this location")
+                for block in power.values():
+                    block["as_of"] = as_of
+                indicators.update(power)
+                sources["NASA POWER"] = SourceStatus.available.value
+                await set_state("NASA POWER", SourceProgress.done)
+            except Exception as exc:
+                logger.warning("NASA POWER pull failed: %r", exc)
+                sources["NASA POWER"] = SourceStatus.pending.value
+                gaps.append(f"NASA POWER rainfall and temperature unavailable ({type(exc).__name__})")
+                await set_state("NASA POWER", SourceProgress.failed)
+
+        async def pull_terrain() -> None:
+            await set_state("SRTM", SourceProgress.running)
+            try:
+                terrain = await asyncio.to_thread(terrain_summary, boundary)  # blocking code
+                terrain["as_of"] = as_of
+                indicators["terrain"] = terrain
+                sources["SRTM"] = SourceStatus.available.value
+                await set_state("SRTM", SourceProgress.done)
+            except Exception as exc:
+                logger.warning("SRTM terrain pull failed: %r", exc)
+                sources["SRTM"] = SourceStatus.pending.value
+                gaps.append(f"SRTM terrain unavailable ({type(exc).__name__})")
+                await set_state("SRTM", SourceProgress.failed)
+
+        await asyncio.gather(pull_power(), pull_terrain())
+
+        got_data = "rainfall" in indicators or "terrain" in indicators
+        indicators["data_gaps"] = gaps + [UNWIRED_GAP]
+        update: dict = {
+            "status": RunStatus.complete.value if got_data else RunStatus.failed.value,
+            "completed_at": datetime.now(timezone.utc),
+            "sources": sources,
+            "progress": dict(progress),
+            "indicators": indicators if got_data else None,
+            "error": None if got_data else "; ".join(gaps) or "No NASA data could be retrieved",
+        }
+    except Exception as exc:  # never leave a run stuck on RUNNING
+        logger.exception("Analysis run %s crashed", run_oid)
+        update = {
+            "status": RunStatus.failed.value,
+            "completed_at": datetime.now(timezone.utc),
+            "progress": {
+                k: (v if v == SourceProgress.done.value else SourceProgress.failed.value)
+                for k, v in progress.items()
+            },
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+    await _save(run_oid, **update)
+
+
+@router.post("/{farm_id}/run-analysis", status_code=202)
+async def run_analysis(
+    farm_id: str,
+    background_tasks: BackgroundTasks,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    Start an analysis run. Returns 202 + RUNNING straight away; the NASA pull
+    happens in a background task. Poll /analysis-status until COMPLETE. Owner only.
+    """
+    farm = await get_owned_farm(farm_id, user_id)
+    if not farm.get("boundary"):
+        raise HTTPException(status_code=422, detail="Save a farm boundary before running analysis")
+
+    db = get_db()
+    fid = str(farm["_id"])
+    now = datetime.now(timezone.utc)
+
+    active = await db.analysis_runs.find_one(
+        {"farm_id": fid, "status": RunStatus.running.value}, sort=[("requested_at", -1)]
+    )
+    if active and now - active["requested_at"] < STALE_RUN_AFTER:
+        raise HTTPException(status_code=409, detail="An analysis is already running for this farm")
+
+    doc = {
+        "farm_id": fid,
+        "status": RunStatus.running.value,
+        "window": "Jan-Dec history",
+        "requested_at": now,
+        "completed_at": None,
+        "error": None,
+        "indicators": None,
+        "sources": {k: v.value for k, v in TRACKED_SOURCES.items()},
+        "progress": {name: SourceProgress.queued.value for name in PULL_PLAN},
+    }
+    inserted = await db.analysis_runs.insert_one(doc)
+    background_tasks.add_task(execute_nasa_pull, inserted.inserted_id, farm["boundary"])
+    return {"run_id": str(inserted.inserted_id), "status": RunStatus.running.value}
+
+
+@router.get("/{farm_id}/analysis-status")
+async def analysis_status(farm_id: str, user_id: str = Depends(get_current_user_id)):
+    """
+    Latest run + per-source data status (dashboard table) + live per-source
+    progress (progress screen). Poll this every 1-2 s while status is RUNNING.
+    """
+    farm = await get_accessible_farm(farm_id, user_id)
+    doc = await get_db().analysis_runs.find_one(
+        {"farm_id": str(farm["_id"])}, sort=[("requested_at", -1)]
+    )
+    latest = run_doc_to_model(doc) if doc else None
+
+    progress = latest.progress if latest else {}
+    total = len(progress)
+    done = sum(1 for v in progress.values() if v == SourceProgress.done)
+    failed = sum(1 for v in progress.values() if v == SourceProgress.failed)
+    return {
+        "farm_id": farm_id,
+        "latest_run": latest,
+        "sources": latest.sources if latest else {},
+        "progress": progress,
+        "progress_summary": {
+            "total": total,
+            "done": done,
+            "failed": failed,
+            "percent_finished": round(100 * (done + failed) / total) if total else 0,
+        },
+    }
+
+
+@router.get("/{farm_id}/evidence")
+async def get_evidence(farm_id: str, user_id: str = Depends(get_current_user_id)):
+    """NASA evidence for the farm map page: farm + boundary + latest completed run."""
+    farm = await get_accessible_farm(farm_id, user_id)
+    doc = await get_db().analysis_runs.find_one(
+        {"farm_id": str(farm["_id"]), "status": RunStatus.complete.value},
+        sort=[("completed_at", -1)],
+    )
+    return {
+        "farm": {
+            "id": str(farm["_id"]),
+            "name": farm["name"],
+            "area_ha": farm["area_ha"],
+            "boundary": farm["boundary"],
+        },
+        "run": run_doc_to_model(doc) if doc else None,
+    }
