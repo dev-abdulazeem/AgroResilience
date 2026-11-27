@@ -5,12 +5,15 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from shapely.geometry import shape
 
+from app.config import settings
 from app.db import get_db
 from app.models.analysis import AnalysisRun, RunStatus, SourceProgress, SourceStatus
 from app.routers.auth import get_current_user_id
 from app.services.farm_access import get_accessible_farm, get_owned_farm
+from app.services.nasa.appeears import AppEEARSClient, AppEEARSError
 from app.services.nasa.power import fetch_power_climatology
 from app.services.nasa.terrain import terrain_summary
+from app.services.nasa.vegetation import fetch_ndvi
 
 logger = logging.getLogger(__name__)
 
@@ -31,9 +34,10 @@ TRACKED_SOURCES: dict[str, SourceStatus] = {
 
 # Sources that a run actually pulls. Each one reports live progress.
 # Add a source here when you wire it (Landsat, SMAP, ...).
-PULL_PLAN: list[str] = ["NASA POWER", "SRTM"]
+PULL_PLAN: list[str] = ["NASA POWER", "SRTM", "MODIS/VIIRS"]
 
-UNWIRED_GAP = "Landsat, MODIS/VIIRS, ECOSTRESS, SMAP and GRACE-FO are not connected yet"
+UNWIRED_GAP = "Landsat/HLS, VIIRS, ECOSTRESS, SMAP and GRACE-FO are not connected yet"
+VEGETATION_CACHE = timedelta(days=7)  # reuse a recent NDVI pull for the same farm centre
 STALE_RUN_AFTER = timedelta(minutes=10)  # a RUNNING run older than this is treated as dead
 
 
@@ -56,10 +60,34 @@ async def _save(run_oid, **fields) -> None:
     await get_db().analysis_runs.update_one({"_id": run_oid}, {"$set": fields})
 
 
-async def execute_nasa_pull(run_oid, boundary: dict) -> None:
+async def _cached_vegetation(farm_id: str, lat: float, lng: float) -> dict | None:
+    """A recent NDVI result for the same farm centre, so repeat runs are instant."""
+    run = await get_db().analysis_runs.find_one(
+        {
+            "farm_id": farm_id,
+            "status": RunStatus.complete.value,
+            "completed_at": {"$gte": datetime.now(timezone.utc) - VEGETATION_CACHE},
+            "indicators.vegetation": {"$exists": True},
+        },
+        sort=[("completed_at", -1)],
+        projection={"indicators.vegetation": 1},
+    )
+    veg = ((run or {}).get("indicators") or {}).get("vegetation")
+    if veg and veg.get("point") == {"lat": round(lat, 5), "lng": round(lng, 5)}:
+        return {**veg, "from_cache": True}
+    return None
+
+
+def _gap_text(label: str, exc: Exception) -> str:
+    # AppEEARSError messages are written to be safe and readable; others just show the type
+    detail = str(exc) if isinstance(exc, AppEEARSError) else type(exc).__name__
+    return f"{label} unavailable ({detail})"
+
+
+async def execute_nasa_pull(run_oid, farm_id: str, boundary: dict) -> None:
     """
-    Background task: pull NASA POWER climate and SRTM terrain for the farm, in
-    parallel, saving per-source progress as each one starts and finishes.
+    Background task: pull NASA POWER climate, SRTM terrain and MODIS vegetation
+    (NDVI) for the farm, in parallel, saving per-source progress as each one starts and finishes.
     A source that fails becomes a named data gap instead of being guessed.
     If nothing at all can be retrieved the run is FAILED.
     """
@@ -108,9 +136,33 @@ async def execute_nasa_pull(run_oid, boundary: dict) -> None:
                 gaps.append(f"SRTM terrain unavailable ({type(exc).__name__})")
                 await set_state("SRTM", SourceProgress.failed)
 
-        await asyncio.gather(pull_power(), pull_terrain())
+        async def pull_vegetation() -> None:
+            await set_state("MODIS/VIIRS", SourceProgress.running)
+            try:
+                if not (settings.EARTHDATA_USERNAME and settings.EARTHDATA_PASSWORD):
+                    raise AppEEARSError(
+                        "Earthdata login is not set: add EARTHDATA_USERNAME and EARTHDATA_PASSWORD to .env"
+                    )
+                vegetation = await _cached_vegetation(farm_id, lat, lng)
+                if vegetation is None:
+                    client = AppEEARSClient(
+                        settings.EARTHDATA_USERNAME,
+                        settings.EARTHDATA_PASSWORD,
+                        max_wait_seconds=settings.APPEEARS_MAX_WAIT_SECONDS,
+                    )
+                    vegetation = await fetch_ndvi(client, lat, lng)
+                indicators["vegetation"] = vegetation
+                sources["MODIS/VIIRS"] = SourceStatus.available.value
+                await set_state("MODIS/VIIRS", SourceProgress.done)
+            except Exception as exc:
+                logger.warning("MODIS vegetation pull failed: %r", exc)
+                sources["MODIS/VIIRS"] = SourceStatus.pending.value
+                gaps.append(_gap_text("MODIS vegetation (NDVI)", exc))
+                await set_state("MODIS/VIIRS", SourceProgress.failed)
 
-        got_data = "rainfall" in indicators or "terrain" in indicators
+        await asyncio.gather(pull_power(), pull_terrain(), pull_vegetation())
+
+        got_data = any(k in indicators for k in ("rainfall", "terrain", "vegetation"))
         indicators["data_gaps"] = gaps + [UNWIRED_GAP]
         update: dict = {
             "status": RunStatus.complete.value if got_data else RunStatus.failed.value,
@@ -171,7 +223,7 @@ async def run_analysis(
         "progress": {name: SourceProgress.queued.value for name in PULL_PLAN},
     }
     inserted = await db.analysis_runs.insert_one(doc)
-    background_tasks.add_task(execute_nasa_pull, inserted.inserted_id, farm["boundary"])
+    background_tasks.add_task(execute_nasa_pull, inserted.inserted_id, fid, farm["boundary"])
     return {"run_id": str(inserted.inserted_id), "status": RunStatus.running.value}
 
 

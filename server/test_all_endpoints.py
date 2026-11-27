@@ -1,22 +1,19 @@
 """
-AgroResilience - combined end-to-end test for ALL endpoints.
+AgroResilience - end-to-end test for every endpoint.
 
 1. Keep uvicorn running:                 uvicorn app.main:app --reload --port 8000
-2. In a SECOND terminal (venv active):   pip install requests
+2. In a second terminal (venv active):   pip install requests
 3. Run:                                  python test_all.py
 
-It creates three users (farmer, agronomist, stranger) and one farm, runs every
-endpoint, then revokes the share and deletes the farm at the end.
-If a request fails with 422, the script prints the fields the server expects.
+Creates a farmer, an agronomist and a stranger plus one farm, runs every endpoint,
+then revokes the share and deletes the farm. On a 422 it prints the fields the
+server expects.
 """
 import sys
 import time
 
 import requests
 
-# ----------------------------------------------------------------------------
-# CONFIG - edit payloads here if your models use different field names
-# ----------------------------------------------------------------------------
 BASE = "http://127.0.0.1:8000"
 TIMEOUT = 60
 STAMP = int(time.time())
@@ -26,7 +23,7 @@ PASSWORD = "TestPass123"
 def user_payload(tag, role, idx):
     return {
         "full_name": f"Test {tag}",
-        "phone": f"08{STAMP % 10**8:08d}{idx}",  # 11 digits, unique per user per run
+        "phone": f"08{STAMP % 10**8:08d}{idx}",
         "email": f"{tag}{STAMP}@example.com",
         "password": PASSWORD,
         "role": role,
@@ -35,7 +32,6 @@ def user_payload(tag, role, idx):
     }
 
 
-# ~1.4 ha square in Kaduna State, Nigeria (closed ring, [lon, lat])
 FEATURE = {
     "type": "Feature",
     "properties": {},
@@ -47,7 +43,6 @@ FEATURE = {
         ]],
     },
 }
-# slightly different shape for the PUT /boundary test
 FEATURE_EDITED = {
     "type": "Feature",
     "properties": {},
@@ -77,16 +72,14 @@ SENSOR = {
     "device_name": "Test probe",
 }
 CHAT_MESSAGES = [{"role": "user", "content": "How is rainfall on my farm?"}]
-FAKE_OBJECT_ID = "64b7f3c2a1b2c3d4e5f60718"  # valid format, does not exist
-# ----------------------------------------------------------------------------
+FAKE_OBJECT_ID = "64b7f3c2a1b2c3d4e5f60718"
 
-results = []  # (label, "PASS" | "FAIL" | "SKIP", detail)
+results = []
 tokens = {"farmer": None, "agro": None, "stranger": None}
 emails = {}
 _openapi = None
 
 
-# ---------------------------------------------------------------- helpers ---
 def find_key(obj, key):
     if isinstance(obj, dict):
         if key in obj:
@@ -197,11 +190,9 @@ def call(label, method, tpl, expect, body=None, who="farmer", params=None,
     return r
 
 
-# ------------------------------------------------------------------- main ---
 def main():
     print(f"Testing {BASE}\n")
 
-    # ---- health + meta -----------------------------------------------------
     call("health", "GET", "/health", {200}, who=None)
 
     print("\n== META OPTIONS ==")
@@ -209,7 +200,6 @@ def main():
          check=lambda j: j.get("farm_area_ha") == {"min": 0.01, "max": 50.0}
          and all(k in j for k in ("states", "crops", "equipment", "water_sources", "market_access")))
 
-    # ---- AUTH + test users -------------------------------------------------
     print("\n== AUTH ==")
     farmer = user_payload("farmer", "farmer", 1)
     emails["farmer"] = farmer["email"]
@@ -247,7 +237,6 @@ def main():
         print("\nCould not log in the agronomist/stranger users - cannot run sharing tests.")
         return finish()
 
-    # ---- FARMS & BOUNDARY --------------------------------------------------
     print("\n== FARMS & BOUNDARY ==")
     call("POST /farms/validate-boundary (no farm id)", "POST", "/farms/validate-boundary",
          {200}, FEATURE, check=lambda j: j.get("valid") is True)
@@ -266,7 +255,6 @@ def main():
     call("GET /farms/{id}/boundary/export", "GET", "/farms/{farm_id}/boundary/export",
          {200}, farm_id=fid)
 
-    # ---- PRIORITIES & CONSTRAINTS -----------------------------------------
     print("\n== PRIORITIES & CONSTRAINTS ==")
     call("PUT /farms/{id}/priorities", "PUT", "/farms/{farm_id}/priorities",
          {200}, PRIORITIES, farm_id=fid)
@@ -275,14 +263,12 @@ def main():
     call("PUT /farms/{id}/constraints", "PUT", "/farms/{farm_id}/constraints",
          {200}, CONSTRAINTS, farm_id=fid)
 
-    # ---- SENSORS -----------------------------------------------------------
     print("\n== SENSOR READINGS ==")
     call("POST /farms/{id}/sensor-readings", "POST", "/farms/{farm_id}/sensor-readings",
          {200, 201}, SENSOR, farm_id=fid)
     call("GET /farms/{id}/sensor-readings", "GET", "/farms/{farm_id}/sensor-readings",
          {200}, farm_id=fid)
 
-    # ---- EDIT FARM ---------------------------------------------------------
     print("\n== EDIT FARM ==")
     call("PUT /farms/{id} edits name, state, rotation", "PUT", "/farms/{farm_id}", {200},
          {"name": "Renamed Farm", "state": "Kano", "current_rotation": ["Cassava", "Maize"]},
@@ -294,7 +280,6 @@ def main():
     call("another user cannot edit (404)", "PUT", "/farms/{farm_id}", {404},
          {"name": "Hacked"}, who="stranger", farm_id=fid)
 
-    # ---- SHARING -----------------------------------------------------------
     print("\n== SHARE WITH AGRONOMIST ==")
     r = call("POST /farms/{id}/shares (by email)", "POST", "/farms/{farm_id}/shares",
              {201}, {"identifier": emails["agro"]}, farm_id=fid)
@@ -315,7 +300,6 @@ def main():
     call("stranger cannot read the farm (404)", "GET", "/farms/{farm_id}", {404},
          who="stranger", farm_id=fid)
 
-    # ---- NASA ANALYSIS + live progress ------------------------------------
     print("\n== NASA ANALYSIS ==")
     call("GET rotation-options BEFORE analysis (expect 409)", "GET",
          "/farms/{farm_id}/rotation-options", {409}, farm_id=fid)
@@ -323,11 +307,11 @@ def main():
          "/farms/{farm_id}/run-analysis", {202}, farm_id=fid,
          check=lambda j: j.get("status") == "RUNNING")
 
-    print("      polling analysis-status (up to 2 minutes)...")
+    print("      polling analysis-status (up to 12 minutes)...")
     final_status = None
     seen = []
     farmer_headers = {"Authorization": f"Bearer {tokens['farmer']}"}
-    for _ in range(60):
+    for _ in range(360):
         time.sleep(2)
         try:
             j = requests.get(f"{BASE}/farms/{fid}/analysis-status",
@@ -344,8 +328,8 @@ def main():
         if status in ("COMPLETE", "FAILED", "NEEDS DATA", "NEEDS_DATA"):
             final_status = status
             break
-    record("analysis finished within 2 minutes", final_status is not None,
-           "still RUNNING after 2 minutes - check the uvicorn logs")
+    record("analysis finished within 12 minutes", final_status is not None,
+           "still RUNNING after 12 minutes - check the uvicorn logs")
 
     call("GET /farms/{id}/analysis-status (progress + summary)", "GET",
          "/farms/{farm_id}/analysis-status", {200}, farm_id=fid,
@@ -356,7 +340,6 @@ def main():
     call("GET /farms/{id}/evidence", "GET", "/farms/{farm_id}/evidence",
          {200, 404, 409}, farm_id=fid)
 
-    # ---- RUN LISTS ---------------------------------------------------------
     print("\n== RUN LISTS ==")
     call("GET /farms/{id}/analysis-runs", "GET", "/farms/{farm_id}/analysis-runs", {200},
          farm_id=fid,
@@ -372,7 +355,6 @@ def main():
     call("GET /farms includes latest_analysis (status + date)", "GET", "/farms", {200},
          check=latest_analysis_ok)
 
-    # ---- ROTATION PLANNER --------------------------------------------------
     print("\n== ROTATION PLANNER ==")
     done = final_status == "COMPLETE"
     r = call("GET /farms/{id}/rotation-options", "GET", "/farms/{farm_id}/rotation-options",
@@ -381,20 +363,17 @@ def main():
     call("POST /farms/{id}/scenarios", "POST", "/farms/{farm_id}/scenarios", {200, 201},
          {"name": "Test scenario", "comparison": options or {}}, farm_id=fid)
 
-    # ---- REPORTS & SCENARIOS ----------------------------------------------
     print("\n== REPORTS & SCENARIOS ==")
     call("GET /farms/{id}/scenarios", "GET", "/farms/{farm_id}/scenarios", {200}, farm_id=fid)
     call("GET /farms/{id}/report", "GET", "/farms/{farm_id}/report", {200, 409},
          params={"download": "true"}, farm_id=fid)
 
-    # ---- AI ----------------------------------------------------------------
     print("\n== AI MODULE (200 = key configured, 503 = key missing; both are OK) ==")
     call("POST /ai/explain-option", "POST", "/ai/explain-option", {200, 409, 503},
          {"farm_id": fid, "option_index": 0})
     call("POST /ai/chat", "POST", "/ai/chat", {200, 503},
          {"farm_id": fid, "messages": CHAT_MESSAGES})
 
-    # ---- NEGATIVE CHECKS ---------------------------------------------------
     print("\n== NEGATIVE CHECKS ==")
     call("GET /farms with NO token (expect 401/403)", "GET", "/farms", {401, 403}, who=None)
     call("GET /farms/not-an-id (expect 400)", "GET", "/farms/{farm_id}", {400},
@@ -402,7 +381,6 @@ def main():
     call("GET /farms/<unknown id> (expect 404)", "GET", "/farms/{farm_id}", {404},
          farm_id=FAKE_OBJECT_ID)
 
-    # ---- CLEAN UP ----------------------------------------------------------
     print("\n== CLEAN UP ==")
     if share_id:
         call("DELETE /farms/{id}/shares/{share_id} (revoke)", "DELETE",

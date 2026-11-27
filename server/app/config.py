@@ -27,5 +27,10 @@ class Settings(BaseSettings):
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
     OPENROUTER_MODEL: str = "openai/gpt-4o-mini"
 
+    # NASA Earthdata (AppEEARS: vegetation, and later Landsat/SMAP/ECOSTRESS) - set in .env
+    EARTHDATA_USERNAME: str = ""
+    EARTHDATA_PASSWORD: str = ""
+    APPEEARS_MAX_WAIT_SECONDS: int = 600   # give up on one AppEEARS request after 10 minutes
+
 
 settings = Settings()

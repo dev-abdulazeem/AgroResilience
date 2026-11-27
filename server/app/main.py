@@ -8,6 +8,7 @@ from app.db import close_db, connect_db
 from app.routers import (
     ai,
     analysis,
+    api_json,
     auth,
     farms,
     meta,
@@ -48,6 +49,7 @@ app.add_middleware(
 
 # Routers
 app.include_router(meta.router)
+app.include_router(api_json.router)
 app.include_router(auth.router)
 app.include_router(farms.router)
 app.include_router(shares.router)
