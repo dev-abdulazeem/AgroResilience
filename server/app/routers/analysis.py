@@ -10,6 +10,7 @@ from app.db import get_db
 from app.models.analysis import AnalysisRun, RunStatus, SourceProgress, SourceStatus
 from app.routers.auth import get_current_user_id
 from app.services.farm_access import get_accessible_farm, get_owned_farm
+from app.services.demo_data import demo_indicators
 from app.services.nasa.appeears import AppEEARSClient, AppEEARSError
 from app.services.nasa.power import fetch_power_climatology
 from app.services.nasa.terrain import terrain_summary
@@ -86,16 +87,22 @@ def _gap_text(label: str, exc: Exception) -> str:
 
 async def execute_nasa_pull(run_oid, farm_id: str, boundary: dict) -> None:
     """
-    Background task: pull NASA POWER climate, SRTM terrain and MODIS vegetation
-    (NDVI) for the farm, in parallel, saving per-source progress as each one starts and finishes.
-    A source that fails becomes a named data gap instead of being guessed.
+    Background task: collect the farm's indicators and save per-source progress.
+
+    settings.DATA_MODE decides where the data comes from:
+      demo  - sample data, no network, every figure labelled DEMO (safe for pitches)
+      mixed - real NASA POWER + SRTM, demo vegetation
+      live  - everything real
+    A real source that fails becomes a named data gap instead of being guessed.
     If nothing at all can be retrieved the run is FAILED.
     """
+    mode = settings.DATA_MODE
     as_of = datetime.now(timezone.utc).date().isoformat()
     sources = {k: v.value for k, v in TRACKED_SOURCES.items()}
     progress = {name: SourceProgress.queued.value for name in PULL_PLAN}
-    indicators: dict = {"as_of": as_of}
+    indicators: dict = {"as_of": as_of, "data_mode": mode}
     gaps: list[str] = []
+    demo_sources: list[str] = []
 
     async def set_state(name: str, state: SourceProgress) -> None:
         progress[name] = state.value
@@ -104,8 +111,21 @@ async def execute_nasa_pull(run_oid, farm_id: str, boundary: dict) -> None:
     try:
         point = shape(boundary["geometry"]).centroid
         lat, lng = point.y, point.x
+        demo = demo_indicators(lat, lng) if mode != "live" else {}
+
+        async def use_demo(name: str, keys: tuple, pause: float) -> None:
+            """Fill a source with labelled demo data (never counted as a real NASA source)."""
+            await set_state(name, SourceProgress.running)
+            await asyncio.sleep(settings.DEMO_STEP_SECONDS * pause)
+            for key in keys:
+                indicators[key] = demo[key]
+            sources[name] = SourceStatus.pending.value
+            demo_sources.append(name)
+            await set_state(name, SourceProgress.done)
 
         async def pull_power() -> None:
+            if mode == "demo":
+                return await use_demo("NASA POWER", ("rainfall", "temperature"), 1.0)
             await set_state("NASA POWER", SourceProgress.running)
             try:
                 power = await fetch_power_climatology(lat, lng)
@@ -123,6 +143,8 @@ async def execute_nasa_pull(run_oid, farm_id: str, boundary: dict) -> None:
                 await set_state("NASA POWER", SourceProgress.failed)
 
         async def pull_terrain() -> None:
+            if mode == "demo":
+                return await use_demo("SRTM", ("terrain",), 1.6)
             await set_state("SRTM", SourceProgress.running)
             try:
                 terrain = await asyncio.to_thread(terrain_summary, boundary)  # blocking code
@@ -137,6 +159,8 @@ async def execute_nasa_pull(run_oid, farm_id: str, boundary: dict) -> None:
                 await set_state("SRTM", SourceProgress.failed)
 
         async def pull_vegetation() -> None:
+            if mode in ("demo", "mixed"):
+                return await use_demo("MODIS/VIIRS", ("vegetation",), 2.4)
             await set_state("MODIS/VIIRS", SourceProgress.running)
             try:
                 if not (settings.EARTHDATA_USERNAME and settings.EARTHDATA_PASSWORD):
@@ -161,6 +185,12 @@ async def execute_nasa_pull(run_oid, farm_id: str, boundary: dict) -> None:
                 await set_state("MODIS/VIIRS", SourceProgress.failed)
 
         await asyncio.gather(pull_power(), pull_terrain(), pull_vegetation())
+
+        if demo_sources:
+            labels = {"NASA POWER": "rainfall and temperature", "SRTM": "terrain", "MODIS/VIIRS": "vegetation (NDVI)"}
+            what = ", ".join(labels[s] for s in PULL_PLAN if s in demo_sources)
+            gaps.insert(0, f"DEMO DATA: {what} are sample values for demonstration, not NASA measurements")
+        indicators["demo_sources"] = demo_sources
 
         got_data = any(k in indicators for k in ("rainfall", "terrain", "vegetation"))
         indicators["data_gaps"] = gaps + [UNWIRED_GAP]

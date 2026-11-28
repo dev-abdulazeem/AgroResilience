@@ -46,7 +46,7 @@ CHAT_GUARDRAILS = (
     "(6) NEVER output JSON, code blocks or raw data dumps, and never paste the "
     "farm data back; pick out only the figures that answer the question and say "
     "them in words (for example, 'about 1,150 mm of rain a year'). "
-    "(7) If a figure is labelled as a placeholder or dev data, say clearly that it "
+    "(7) If a figure is labelled as placeholder, demo or dev data, say clearly that it "
     "is sample data and not a real NASA measurement."
 )
 

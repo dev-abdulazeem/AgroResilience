@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -31,6 +33,13 @@ class Settings(BaseSettings):
     EARTHDATA_USERNAME: str = ""
     EARTHDATA_PASSWORD: str = ""
     APPEEARS_MAX_WAIT_SECONDS: int = 600   # give up on one AppEEARS request after 10 minutes
+
+    # Where analysis data comes from (set DATA_MODE in .env):
+    #   demo  = instant sample data, no NASA calls, every figure labelled DEMO (safe for pitches)
+    #   mixed = real NASA POWER rainfall/temperature + SRTM terrain, demo vegetation
+    #   live  = everything real (vegetation can take minutes to hours)
+    DATA_MODE: Literal["demo", "mixed", "live"] = "demo"
+    DEMO_STEP_SECONDS: float = 2.0   # demo mode only: pause so the progress screen is visible (0 = instant)
 
 
 settings = Settings()
