@@ -41,5 +41,13 @@ class Settings(BaseSettings):
     DATA_MODE: Literal["demo", "mixed", "live"] = "demo"
     DEMO_STEP_SECONDS: float = 2.0   # demo mode only: pause so the progress screen is visible (0 = instant)
 
+    # Analysis run execution
+    #   RUN_INLINE=true  -> finish the NASA pull inside the request (use on serverless hosts,
+    #                       which kill background tasks after the response is sent). AWS Lambda
+    #                       and Vercel are also detected automatically.
+    #   RUN_TIMEOUT_SECONDS -> hard cap per run; keep it below your host's function time limit
+    RUN_INLINE: bool = False
+    RUN_TIMEOUT_SECONDS: int = 120
+
 
 settings = Settings()
