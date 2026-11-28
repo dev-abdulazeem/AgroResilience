@@ -9,6 +9,8 @@ and are repeatable: the same farm location always gives the same values.
 import random
 from datetime import date, timedelta
 
+# Label stamped on every demo block so it can never pass as real NASA data.
+DEMO_LABEL = "DEMO - sample data, not a NASA measurement"
 
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
