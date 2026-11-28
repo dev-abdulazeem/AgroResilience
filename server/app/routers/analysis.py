@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
@@ -42,6 +43,16 @@ VEGETATION_CACHE = timedelta(days=7)  # reuse a recent NDVI pull for the same fa
 STALE_RUN_AFTER = timedelta(minutes=10)  # a RUNNING run older than this is treated as dead
 
 
+def _run_inline() -> bool:
+    """
+    Serverless hosts (AWS Lambda, Vercel) freeze or kill BackgroundTasks once the
+    response is sent, which leaves runs stuck on RUNNING. On those hosts (or when
+    RUN_INLINE=true) the pull is awaited inside the request instead.
+    """
+    on_serverless = bool(os.getenv("AWS_LAMBDA_FUNCTION_NAME") or os.getenv("VERCEL"))
+    return settings.RUN_INLINE or on_serverless
+
+
 def run_doc_to_model(doc: dict) -> AnalysisRun:
     return AnalysisRun(
         id=str(doc["_id"]),
@@ -62,7 +73,7 @@ async def _save(run_oid, **fields) -> None:
 
 
 async def _cached_vegetation(farm_id: str, lat: float, lng: float) -> dict | None:
-    """A recent NDVI result for the same farm centre, so repeat runs are instant."""
+    """A recent REAL NDVI result for the same farm centre, so repeat runs are instant."""
     run = await get_db().analysis_runs.find_one(
         {
             "farm_id": farm_id,
@@ -74,7 +85,12 @@ async def _cached_vegetation(farm_id: str, lat: float, lng: float) -> dict | Non
         projection={"indicators.vegetation": 1},
     )
     veg = ((run or {}).get("indicators") or {}).get("vegetation")
-    if veg and veg.get("point") == {"lat": round(lat, 5), "lng": round(lng, 5)}:
+    # Never reuse demo data as if it were a real NASA measurement
+    if (
+        veg
+        and not veg.get("demo")
+        and veg.get("point") == {"lat": round(lat, 5), "lng": round(lng, 5)}
+    ):
         return {**veg, "from_cache": True}
     return None
 
@@ -87,14 +103,15 @@ def _gap_text(label: str, exc: Exception) -> str:
 
 async def execute_nasa_pull(run_oid, farm_id: str, boundary: dict) -> None:
     """
-    Background task: collect the farm's indicators and save per-source progress.
+    Collect the farm's indicators and save per-source progress.
 
     settings.DATA_MODE decides where the data comes from:
       demo  - sample data, no network, every figure labelled DEMO (safe for pitches)
       mixed - real NASA POWER + SRTM, demo vegetation
       live  - everything real
     A real source that fails becomes a named data gap instead of being guessed.
-    If nothing at all can be retrieved the run is FAILED.
+    If nothing at all can be retrieved the run is FAILED. The whole pull is capped
+    by settings.RUN_TIMEOUT_SECONDS so a run can never hang on RUNNING.
     """
     mode = settings.DATA_MODE
     as_of = datetime.now(timezone.utc).date().isoformat()
@@ -184,7 +201,11 @@ async def execute_nasa_pull(run_oid, farm_id: str, boundary: dict) -> None:
                 gaps.append(_gap_text("MODIS vegetation (NDVI)", exc))
                 await set_state("MODIS/VIIRS", SourceProgress.failed)
 
-        await asyncio.gather(pull_power(), pull_terrain(), pull_vegetation())
+        # Hard cap so a run can never hang forever on RUNNING
+        await asyncio.wait_for(
+            asyncio.gather(pull_power(), pull_terrain(), pull_vegetation()),
+            timeout=settings.RUN_TIMEOUT_SECONDS,
+        )
 
         if demo_sources:
             labels = {"NASA POWER": "rainfall and temperature", "SRTM": "terrain", "MODIS/VIIRS": "vegetation (NDVI)"}
@@ -201,6 +222,17 @@ async def execute_nasa_pull(run_oid, farm_id: str, boundary: dict) -> None:
             "progress": dict(progress),
             "indicators": indicators if got_data else None,
             "error": None if got_data else "; ".join(gaps) or "No NASA data could be retrieved",
+        }
+    except asyncio.TimeoutError:
+        logger.error("Analysis run %s timed out after %ss", run_oid, settings.RUN_TIMEOUT_SECONDS)
+        update = {
+            "status": RunStatus.failed.value,
+            "completed_at": datetime.now(timezone.utc),
+            "progress": {
+                k: (v if v == SourceProgress.done.value else SourceProgress.failed.value)
+                for k, v in progress.items()
+            },
+            "error": f"Analysis timed out after {settings.RUN_TIMEOUT_SECONDS} seconds",
         }
     except Exception as exc:  # never leave a run stuck on RUNNING
         logger.exception("Analysis run %s crashed", run_oid)
@@ -224,8 +256,10 @@ async def run_analysis(
     user_id: str = Depends(get_current_user_id),
 ):
     """
-    Start an analysis run. Returns 202 + RUNNING straight away; the NASA pull
-    happens in a background task. Poll /analysis-status until COMPLETE. Owner only.
+    Start an analysis run. On a normal server it returns 202 + RUNNING straight
+    away and the pull continues in a background task; poll /analysis-status until
+    COMPLETE. On serverless hosts the pull runs inside the request, so the run is
+    already finished when this returns. Owner only.
     """
     farm = await get_owned_farm(farm_id, user_id)
     if not farm.get("boundary"):
@@ -235,10 +269,26 @@ async def run_analysis(
     fid = str(farm["_id"])
     now = datetime.now(timezone.utc)
 
-    active = await db.analysis_runs.find_one(
-        {"farm_id": fid, "status": RunStatus.running.value}, sort=[("requested_at", -1)]
+    # 1. Close any run stuck on RUNNING past the cutoff (done in the database,
+    #    so there is no datetime subtraction that could crash on naive values)
+    await db.analysis_runs.update_many(
+        {
+            "farm_id": fid,
+            "status": RunStatus.running.value,
+            "requested_at": {"$lt": now - STALE_RUN_AFTER},
+        },
+        {
+            "$set": {
+                "status": RunStatus.failed.value,
+                "error": "Run timed out and was closed automatically",
+                "completed_at": now,
+            }
+        },
     )
-    if active and now - active["requested_at"] < STALE_RUN_AFTER:
+
+    # 2. Anything still RUNNING is genuinely recent
+    active = await db.analysis_runs.find_one({"farm_id": fid, "status": RunStatus.running.value})
+    if active:
         raise HTTPException(status_code=409, detail="An analysis is already running for this farm")
 
     doc = {
@@ -253,6 +303,13 @@ async def run_analysis(
         "progress": {name: SourceProgress.queued.value for name in PULL_PLAN},
     }
     inserted = await db.analysis_runs.insert_one(doc)
+
+    # 3. Serverless: finish the work before responding so the run cannot be frozen mid-way
+    if _run_inline():
+        await execute_nasa_pull(inserted.inserted_id, fid, farm["boundary"])
+        final = await db.analysis_runs.find_one({"_id": inserted.inserted_id})
+        return {"run_id": str(inserted.inserted_id), "status": (final or {}).get("status", RunStatus.failed.value)}
+
     background_tasks.add_task(execute_nasa_pull, inserted.inserted_id, fid, farm["boundary"])
     return {"run_id": str(inserted.inserted_id), "status": RunStatus.running.value}
 
